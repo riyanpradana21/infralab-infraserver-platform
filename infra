@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+LIFECYCLE_DIR="$PROJECT_ROOT/storage/app/infra-lifecycle"
+LOGS_DIR="$LIFECYCLE_DIR/logs"
+PIDS_FILE="$LIFECYCLE_DIR/pids.json"
+HEARTBEAT_FILE="$LIFECYCLE_DIR/heartbeat.lock"
+STATE_FILE="$LIFECYCLE_DIR/state.json"
+
+mkdir -p "$LIFECYCLE_DIR" "$LOGS_DIR"
+
+compose_cmd() {
+  if docker compose version >/dev/null 2>&1; then
+    docker compose -p infra-platform "$@"
+  else
+    docker-compose -p infra-platform "$@"
+  fi
+}
+
+write_state() {
+  printf '{"state":"%s","updated_at":"%s"}\n' "$1" "$(date -Iseconds)" > "$STATE_FILE"
+}
+
+update_heartbeat() {
+  printf '{"supervisor_pid":%d,"timestamp":"%s"}\n' "$$" "$(date -Iseconds)" > "$HEARTBEAT_FILE"
+}
+
+stop_managed_processes() {
+  if [[ ! -f "$PIDS_FILE" ]]; then return; fi
+  for key in scheduler queue reverb web watchdog; do
+    pid=$(php -r "echo json_decode(file_get_contents('$PIDS_FILE'), true)['$key'] ?? 0;" 2>/dev/null || echo 0)
+    if [[ "$pid" -gt 0 ]] && kill -0 "$pid" 2>/dev/null; then
+      echo "  Stopping $key (PID $pid)..."
+      kill -TERM "$pid" 2>/dev/null || true
+    fi
+  done
+  rm -f "$PIDS_FILE"
+}
+
+start_infra() {
+  if [[ -f "$PIDS_FILE" ]]; then
+    web_pid=$(php -r "echo json_decode(file_get_contents('$PIDS_FILE'), true)['web'] ?? 0;" 2>/dev/null || echo 0)
+    if [[ "$web_pid" -gt 0 ]] && kill -0 "$web_pid" 2>/dev/null; then
+      echo "[INFO] Infra Platform is already running."
+      return 0
+    fi
+  fi
+
+  command -v php >/dev/null || { echo "PHP is required."; exit 1; }
+  docker info >/dev/null 2>&1 || { echo "Docker daemon is not running."; exit 1; }
+
+  write_state "starting"
+  (cd "$PROJECT_ROOT" && compose_cmd up -d mysql)
+
+  echo "Waiting for MySQL health..."
+  for _ in $(seq 1 30); do
+    if [[ "$(docker inspect --format '{{.State.Health.Status}}' infra-sim-mysql 2>/dev/null || true)" == "healthy" ]]; then
+      break
+    fi
+    sleep 2
+  done
+
+  (cd "$PROJECT_ROOT" && php artisan migrate --force)
+  USER_COUNT=$(cd "$PROJECT_ROOT" && php artisan tinker --execute="echo \App\Models\User::count();" 2>/dev/null | tr -d '[:space:]' || echo "0")
+  if [[ "$USER_COUNT" == "0" || -z "$USER_COUNT" ]]; then
+    (cd "$PROJECT_ROOT" && php artisan db:seed --force)
+  fi
+
+  (cd "$PROJECT_ROOT" && compose_cmd up -d --build sftpgo nas-service sim-engine)
+
+  (cd "$PROJECT_ROOT" && nohup php artisan queue:work --sleep=3 --tries=3 > "$LOGS_DIR/queue.log" 2> "$LOGS_DIR/queue.err.log" & echo $! > "$LOGS_DIR/queue.pid")
+  (cd "$PROJECT_ROOT" && nohup php artisan reverb:start --host=127.0.0.1 --port=8080 > "$LOGS_DIR/reverb.log" 2> "$LOGS_DIR/reverb.err.log" & echo $! > "$LOGS_DIR/reverb.pid")
+  (cd "$PROJECT_ROOT" && nohup php artisan schedule:work > "$LOGS_DIR/scheduler.log" 2> "$LOGS_DIR/scheduler.err.log" & echo $! > "$LOGS_DIR/scheduler.pid")
+  (cd "$PROJECT_ROOT" && nohup php artisan serve --host=127.0.0.1 --port=8000 > "$LOGS_DIR/web.log" 2> "$LOGS_DIR/web.err.log" & echo $! > "$LOGS_DIR/web.pid")
+
+  update_heartbeat
+  nohup bash "$PROJECT_ROOT/scripts/watchdog.sh" "$PROJECT_ROOT" > /dev/null 2>&1 &
+  echo $! > "$LOGS_DIR/watchdog.pid"
+
+  printf '{"queue":%d,"reverb":%d,"scheduler":%d,"web":%d,"watchdog":%d}\n' \
+    "$(cat "$LOGS_DIR/queue.pid")" \
+    "$(cat "$LOGS_DIR/reverb.pid")" \
+    "$(cat "$LOGS_DIR/scheduler.pid")" \
+    "$(cat "$LOGS_DIR/web.pid")" \
+    "$(cat "$LOGS_DIR/watchdog.pid")" > "$PIDS_FILE"
+
+  write_state "running"
+  echo "Infra Platform started at http://127.0.0.1:8000 (SIMULATION MODE)"
+}
+
+stop_infra() {
+  write_state "stopping"
+  (cd "$PROJECT_ROOT" && php artisan infra:close-terminals >/dev/null 2>&1 || true)
+  stop_managed_processes
+  rm -f "$HEARTBEAT_FILE"
+  (cd "$PROJECT_ROOT" && compose_cmd down --remove-orphans)
+  write_state "stopped"
+  echo "Graceful shutdown complete."
+}
+
+trap stop_infra INT TERM
+
+case "${1:-status}" in
+  up) start_infra ;;
+  down) stop_infra ;;
+  status)
+    cat "$STATE_FILE" 2>/dev/null || echo '{"state":"unknown"}'
+    (cd "$PROJECT_ROOT" && compose_cmd ps)
+    ;;
+  logs)
+    tail -n 20 "$LOGS_DIR"/*.log 2>/dev/null || true
+    (cd "$PROJECT_ROOT" && compose_cmd logs --tail=20)
+    ;;
+  restart) stop_infra; start_infra ;;
+  *) echo "Usage: ./infra {up|down|status|logs|restart}"; exit 1 ;;
+esac

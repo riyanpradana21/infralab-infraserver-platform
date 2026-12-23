@@ -1,0 +1,113 @@
+name: infra-platform
+
+services:
+  mysql:
+    image: mysql:8.0
+    container_name: infra-sim-mysql
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: ${DB_DATABASE:-infra_platform}
+      MYSQL_USER: ${INFRA_MYSQL_USER:-infra_user}
+      MYSQL_PASSWORD: ${DB_PASSWORD:-infra_secret}
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-${DB_ROOT_PASSWORD:-infra_root_secret}}
+    ports:
+      - "${INFRA_MYSQL_PORT:-3307}:3306"
+    volumes:
+      - infra_mysql_data:/var/lib/mysql
+    networks:
+      - infra-sim-net
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "root", "-p${DB_PASSWORD:-${DB_ROOT_PASSWORD:-infra_root_secret}}"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    labels:
+      com.infra-platform.managed: "true"
+      com.infra-platform.service: "database"
+
+  sftpgo:
+    image: drakkan/sftpgo:v2.6
+    container_name: infra-sim-sftpgo
+    restart: unless-stopped
+    environment:
+      SFTPGO_SFTPD__BINDINGS__0__PORT: 2022
+      SFTPGO_HTTPD__BINDINGS__0__PORT: 8080
+      SFTPGO_DATA_PROVIDER__CREATE_DEFAULT_ADMIN: "true"
+      SFTPGO_DEFAULT_ADMIN_USERNAME: ${SFTP_ADMIN_USER:-sftpadmin}
+      SFTPGO_DEFAULT_ADMIN_PASSWORD: ${SFTP_ADMIN_PASSWORD:-InfraSftpAdmin2026!}
+    ports:
+      - "${INFRA_SFTP_PORT:-2022}:2022"
+      - "${INFRA_SFTP_API_PORT:-8090}:8080"
+    volumes:
+      - infra_sftp_data:/srv/sftpgo
+      - infra_sftp_config:/var/lib/sftpgo
+    networks:
+      - infra-sim-net
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+    labels:
+      com.infra-platform.managed: "true"
+      com.infra-platform.service: "sftp"
+
+  nas-service:
+    build:
+      context: ./docker/nas-service
+      dockerfile: Dockerfile
+    container_name: infra-sim-nas
+    restart: unless-stopped
+    environment:
+      PORT: 8091
+      NAS_ROOT: /nas-storage
+    ports:
+      - "${INFRA_NAS_PORT:-8091}:8091"
+    volumes:
+      - infra_nas_data:/nas-storage
+    networks:
+      - infra-sim-net
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8091/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    labels:
+      com.infra-platform.managed: "true"
+      com.infra-platform.service: "nas"
+
+  sim-engine:
+    build:
+      context: ./docker/sim-engine
+      dockerfile: Dockerfile
+    container_name: infra-sim-engine
+    restart: unless-stopped
+    environment:
+      PORT: 8092
+    ports:
+      - "${INFRA_SIM_PORT:-8092}:8092"
+    networks:
+      - infra-sim-net
+    healthcheck:
+      test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:8092/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))\""]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    labels:
+      com.infra-platform.managed: "true"
+      com.infra-platform.service: "sim-engine"
+
+networks:
+  infra-sim-net:
+    name: infra-sim-net
+    driver: bridge
+
+volumes:
+  infra_mysql_data:
+    name: infra_mysql_data
+  infra_sftp_data:
+    name: infra_sftp_data
+  infra_sftp_config:
+    name: infra_sftp_config
+  infra_nas_data:
+    name: infra_nas_data
